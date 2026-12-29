@@ -24,7 +24,15 @@ import android.view.View
 import android.view.ViewGroup
 import android.widget.*
 import org.json.JSONObject
+import java.io.File
 import java.util.Calendar
+import android.Manifest
+import android.content.pm.PackageManager
+import android.provider.MediaStore
+import android.speech.RecognitionListener
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
+import androidx.core.content.FileProvider
 
 class ReminderReceiver : BroadcastReceiver() {
     override fun onReceive(ctx: Context, intent: Intent) {
@@ -76,6 +84,11 @@ class MainActivity : Activity() {
     private var reportRange = "month" // day | week | month
     private var searchQ = ""
     private var unlocked = false
+    private var expFilter = "all" // all | today | month
+    private var rangeFrom = ""
+    private var rangeTo = ""
+    private var pendingPhotoUri: Uri? = null
+    companion object { const val REQ_CAMERA = 41; const val REQ_GALLERY = 42; const val REQ_RESTORE = 43; const val REQ_MIC = 44 }
 
     // theme
     private val dark get() = store.getBool("dark", true)
@@ -91,7 +104,7 @@ class MainActivity : Activity() {
     private val blue = Color.parseColor("#38BDF8")
 
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
-    private fun round(c: Int, r: Int = 16): GradientDrawable =
+    private fun round(c: Int, r: Int = 18): GradientDrawable =
         GradientDrawable().apply { setColor(c); cornerRadius = dp(r).toFloat() }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -116,10 +129,11 @@ class MainActivity : Activity() {
         val titles = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         titles.addView(tv("🧱 " + store.getStr("kilnName", "भट्ठा हिसाब"), 21, txt, true))
         titles.addView(tv(Fmt.pretty(Fmt.today()) + "  •  रोज़ का हिसाब", 12, mut))
+        head.addView(iconBtn("☰") { menuDialog() })
         head.addView(titles, LinearLayout.LayoutParams(0, -2, 1f))
+        head.addView(iconBtn("📷") { photoEntryDialog() })
         head.addView(iconBtn("🔍") { searchDialog() })
         head.addView(iconBtn(if (dark) "☀️" else "🌙") { store.putBool("dark", !dark); buildUi() })
-        head.addView(iconBtn("⚙️") { settingsDialog() })
         root.addView(head)
         scroll = ScrollView(this)
         content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(14), dp(4), dp(14), dp(90)) }
@@ -328,7 +342,24 @@ class MainActivity : Activity() {
     private fun inRange(date: String, range: String): Boolean = when (range) {
         "day" -> date == Fmt.today()
         "week" -> date >= Fmt.daysAgo(6)
+        "custom" -> rangeFrom.isEmpty() || (date >= rangeFrom && date <= rangeTo)
         else -> Fmt.monthOf(date) == Fmt.thisMonth()
+    }
+    private fun filterOk(date: String): Boolean = when (expFilter) {
+        "today" -> date == Fmt.today()
+        "month" -> Fmt.monthOf(date) == Fmt.thisMonth()
+        else -> true
+    }
+    /** AI summary: Triple(Plus आया, Minus खर्च, बचा). month=null मतलब कुल. */
+    private fun aiSummary(month: String?): Triple<Double, Double, Double> {
+        fun ok(d: String) = month == null || Fmt.monthOf(d) == month
+        val plus = store.list("money").filter { it.s("dir") == "आया" && ok(it.s("date")) }.sumOf { it.d("amount") } +
+            store.list("personal").filter { it.s("kind") == "आमदनी" && ok(it.s("date")) }.sumOf { it.d("amount") }
+        val minus = store.list("kilnExp").filter { ok(it.s("date")) }.sumOf { it.d("amount") } +
+            store.list("personal").filter { it.s("kind") == "खर्च" && ok(it.s("date")) }.sumOf { it.d("amount") } +
+            store.list("money").filter { it.s("dir") == "गया" && ok(it.s("date")) }.sumOf { it.d("amount") } +
+            store.list("workerPay").filter { ok(it.s("date")) }.sumOf { it.d("amount") }
+        return Triple(plus, minus, plus - minus)
     }
     private fun monthExpense(): Double {
         val m = Fmt.thisMonth()
@@ -346,6 +377,7 @@ class MainActivity : Activity() {
     }
 
     private fun render() {
+        autoBackup()
         try {
             content.removeAllViews()
             when (tab) {
@@ -371,43 +403,39 @@ class MainActivity : Activity() {
         val (kachchi, inKiln, pakki) = stock()
         val monthExp = monthExpense()
 
+        // AI हिसाब summary — Plus / Minus / बचा
+        val sum = aiSummary(null)
+        val sumM = aiSummary(Fmt.thisMonth())
         val hero = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL; background = round(orange, 20); setPadding(dp(16), dp(14), dp(16), dp(14))
+            orientation = LinearLayout.VERTICAL
+            background = GradientDrawable(GradientDrawable.Orientation.TL_BR,
+                intArrayOf(Color.parseColor("#F97316"), Color.parseColor("#C2410C"))).apply { cornerRadius = dp(20).toFloat() } setPadding(dp(16), dp(12), dp(16), dp(12))
             layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) }
         }
-        hero.addView(tv("इस महीने भट्ठे का कुल खर्च (अंदाज़ा)", 13, Color.WHITE))
-        hero.addView(tv(Fmt.money(monthExp), 32, Color.WHITE, true))
-        hero.addView(tv("भट्ठा खर्च + मजदूरी", 11, Color.parseColor("#FFE4C7")))
+        hero.addView(tv("🤖 AI हिसाब — कुल बचा (Plus − Minus)", 13, Color.WHITE))
+        hero.addView(tv(Fmt.money(sum.third), 32, Color.WHITE, true))
+        hero.addView(tv("➕ Plus आया ${Fmt.money(sum.first)}   ➖ Minus खर्च ${Fmt.money(sum.second)}", 13, Color.parseColor("#FFE4C7"), true))
+        hero.addView(tv("इस महीने: Plus ${Fmt.money(sumM.first)} • Minus ${Fmt.money(sumM.second)} • बचा ${Fmt.money(sumM.third)}", 12, Color.WHITE))
+        hero.addView(tv("Plus = पैसा आया + आमदनी | Minus = भट्ठा खर्च + रोज़ खर्च + पैसा गया + मजदूरी दिया", 10, Color.parseColor("#FFE4C7")))
         content.addView(hero)
 
         content.addView(row(
             statCard("🧱 आज पथाई", Fmt.num(pathaiToday), "ईंट", orange),
-            statCard("🧱 आज पकी निकासी", Fmt.num(prodToday.sumOf { it.d("nikasi") }), "ईंट", green)))
+            statCard("🧾 आज खर्च", Fmt.money(expToday), "भट्ठा + अपना", red)))
         content.addView(row(
-            statCard("🧾 आज खर्च", Fmt.money(expToday), "भट्ठा + अपना", red),
-            statCard("👷 मजदूरी देना बाकी", Fmt.money(workerDue), "${workers().size} मजदूर", amber)))
-        content.addView(row(
-            statCard("🟫 कच्ची stock", Fmt.num(kachchi), "ईंट", amber),
-            statCard("🔥 भट्ठे में", Fmt.num(inKiln), "ईंट", orange),
-            statCard("🧱 पकी stock", Fmt.num(pakki), "ईंट", green)))
+            statCard("👷 मजदूरी देना बाकी", Fmt.money(workerDue), "${workers().size} मजदूर", amber),
+            statCard("🧱 पकी stock", Fmt.num(pakki), "कच्ची ${Fmt.num(kachchi)} • भट्ठे में ${Fmt.num(inKiln)}", green)))
 
-        content.addView(tv("⚡ जल्दी entry", 16, txt, true).apply { setPadding(0, dp(16), 0, 0) })
-        val q1 = row(smallBtn("🧱 पथाई", orange) { pathaiForm(null) },
-            smallBtn("👷 मजदूर", green) { tab = "workers"; render() },
-            smallBtn("🧾 भट्ठा खर्च", red) { kilnExpForm(null) })
-        val q2 = row(smallBtn("🛒 रोज़ खर्च", blue) { personalForm(null, "खर्च") },
-            smallBtn("👷 हाजिरी", amber) { tab = "workers"; render() },
-            smallBtn("📦 उत्पादन", orange) { prodForm(null) })
-        content.addView(q1); content.addView(q2)
-        content.addView(row(smallBtn("💸 पैसा भेजा/आया", green) { moneyForm(null) }))
-
-        // last 7 days pathai chart
-        val labels = (6 downTo 0).map { Fmt.daysAgo(it).substring(8) }
-        val vals = (6 downTo 0).map { d ->
-            store.list("pathai").filter { it.s("date") == Fmt.daysAgo(d) }.sumOf { it.d("count") }
-        }
-        val cc = card(); cc.addView(tv("📈 पिछले 7 दिन पथाई (ईंट)", 15, txt, true))
-        cc.addView(BarChart(this, labels, vals, orange, mut)); content.addView(cc)
+        content.addView(tv("⚡ जल्दी entry", 16, txt, true).apply { setPadding(0, dp(14), 0, 0) })
+        content.addView(row(smallBtn("📷 Photo से हिसाब", blue) { photoEntryDialog() },
+            smallBtn("🎤 बोलकर entry", green) { voiceEntry() },
+            smallBtn("🧮 Calculator", amber) { calculatorDialog() }))
+        content.addView(row(smallBtn("🧱 पथाई", orange) { pathaiForm(null) },
+            smallBtn("🧾 सामग्री/खर्च", red) { kilnExpForm(null) },
+            smallBtn("💸 पैसा भेजा/आया", green) { moneyForm(null) }))
+        content.addView(row(smallBtn("🛒 रोज़ खर्च", blue) { personalForm(null, "खर्च") },
+            smallBtn("📦 उत्पादन", orange) { prodForm(null) },
+            smallBtn("📄 PDF रिपोर्ट", amber) { reportPdfDialog() }))
 
         val err = store.getStr("lastError")
         if (err.isNotEmpty()) {
@@ -537,6 +565,7 @@ class MainActivity : Activity() {
                     (if (due > 0) "बाकी देना: ${Fmt.money(due)}" else "हिसाब बराबर/advance: ${Fmt.money(-due)}") +
                     "\n— ${store.getStr("kilnName", "भट्ठा हिसाब")}")
             })
+            b2.addView(smallBtn("📄 PDF", blue) { workerPdfDialog(w) })
             b2.addView(smallBtn("✏️ बदलो", amber) { workerForm(w) })
             b2.addView(smallBtn("🗑", red) { confirm("${w.s("name")} को हटाएँ? उसका हिसाब भी हटेगा।") {
                 store.delete("workers", w.s("id"))
@@ -560,14 +589,38 @@ class MainActivity : Activity() {
     }
 
     // ---------- EXPENSES ----------
-    private val kilnCats = listOf("कोयला", "मिट्टी", "लकड़ी", "Tractor", "Diesel/Petrol", "मरम्मत", "मजदूरी", "बिजली", "अन्य")
+    private val baseKilnCats = listOf("बालू", "मिट्टी", "कोयला", "राख/छाई", "लकड़ी", "फार्म/साँचा", "पानी",
+        "डीज़ल", "पेट्रोल", "Tractor/ढुलाई", "बिजली", "मरम्मत", "मजदूरी", "चिमनी/पाइप", "तिरपाल", "अन्य")
+    private fun kilnCats(): List<String> {
+        val custom = store.getStr("customCats").split("|").map { it.trim() }.filter { it.isNotEmpty() }
+        return (baseKilnCats + custom).distinct()
+    }
     private val personalCats = listOf("खाना", "यात्रा", "Recharge", "घर", "दवाई", "कपड़े", "पढ़ाई", "अन्य")
-    private fun kilnExpForm(existing: JSONObject?) {
-        showForm(if (existing == null) "🧾 भट्ठा खर्च" else "🧾 खर्च बदलो", listOf(
+    private fun kilnExpForm(existing: JSONObject?, prefill: JSONObject? = null) {
+        val init = existing ?: prefill
+        showForm(if (existing == null) "🧾 सामग्री / भट्ठा खर्च" else "🧾 खर्च बदलो", listOf(
             Field("date", "तारीख", "date"),
-            Field("cat", "किसमें खर्च", "select", kilnCats, existing?.s("cat") ?: "कोयला"),
-            Field("amount", "रकम ₹", "number"), Field("note", "नोट")
-        ), existing) { o -> if (existing == null) store.add("kilnExp", o) else store.update("kilnExp", o) }
+            Field("cat", "सामग्री / किसमें खर्च", "select", kilnCats(), init?.s("cat")?.ifEmpty { "कोयला" } ?: "कोयला"),
+            Field("qty", "मात्रा (जैसे 5)", "number"),
+            Field("unit", "इकाई", "select", listOf("ट्रॉली", "क्विंटल", "टन", "लीटर", "पीस", "दिन", "अन्य"), init?.s("unit")?.ifEmpty { "ट्रॉली" } ?: "ट्रॉली"),
+            Field("rate", "Rate ₹ प्रति इकाई", "number"),
+            Field("amount", "कुल रकम ₹ (खाली छोड़ो तो मात्रा×rate)", "number"),
+            Field("note", "नोट / किससे लिया")
+        ), init) { o ->
+            if (o.d("amount") == 0.0 && o.d("qty") > 0 && o.d("rate") > 0) o.put("amount", o.d("qty") * o.d("rate"))
+            if (existing == null) store.add("kilnExp", o) else store.update("kilnExp", o)
+        }
+    }
+    private fun addCategoryDialog() {
+        val input = EditText(this).apply { hint = "नई सामग्री का नाम, जैसे भूसा" }
+        AlertDialog.Builder(this).setTitle("➕ नई सामग्री category").setView(input)
+            .setPositiveButton("जोड़ो") { _, _ ->
+                val name = input.text.toString().trim()
+                if (name.isEmpty()) { toast("नाम लिखो"); return@setPositiveButton }
+                val cur = store.getStr("customCats").split("|").filter { it.isNotBlank() }
+                if (name !in cur && name !in baseKilnCats) store.putStr("customCats", (cur + name).joinToString("|"))
+                toast("✅ $name जुड़ गई"); render()
+            }.setNegativeButton("रद्द", null).show()
     }
     private fun personalForm(existing: JSONObject?, kind: String) {
         showForm(if (kind == "आमदनी") "💵 आमदनी entry" else "🛒 रोज़ का खर्च", listOf(
@@ -597,12 +650,17 @@ class MainActivity : Activity() {
             content.addView(row(
                 statCard("आज खर्च", Fmt.money(all.filter { it.s("date") == today }.sumOf { it.d("amount") }), "", red),
                 statCard("इस महीने", Fmt.money(all.filter { Fmt.monthOf(it.s("date")) == m }.sumOf { it.d("amount") }), "", amber)))
-            content.addView(btn("➕ भट्ठा खर्च जोड़ो") { kilnExpForm(null) })
+            content.addView(btn("➕ सामग्री / भट्ठा खर्च जोड़ो") { kilnExpForm(null) })
+            content.addView(row(smallBtn("➕ नई सामग्री category", blue) { addCategoryDialog() },
+                smallBtn("📄 PDF share/save", amber) { kilnPdfDialog() }))
+            content.addView(chipRow(listOf("all" to "सब", "today" to "आज", "month" to "इस महीने"), expFilter) { expFilter = it; render() })
             catChart("इस महीने खर्च किसमें गया", all.filter { Fmt.monthOf(it.s("date")) == m }, orange)
-            val list = all.filter { matches(it) }.sortedByDescending { it.s("date") }
+            val list = all.filter { matches(it) && filterOk(it.s("date")) }.sortedByDescending { it.s("date") }
             if (list.isEmpty()) empty("अभी कोई भट्ठा खर्च नहीं लिखा है।")
             for (e in list.take(60)) content.addView(entryCard(e.s("cat"),
-                Fmt.pretty(e.s("date")) + (if (e.s("note").isNotEmpty()) " • " + e.s("note") else ""),
+                Fmt.pretty(e.s("date")) +
+                    (if (e.d("qty") > 0) " • ${Fmt.num(e.d("qty"))} ${e.s("unit")} × ${Fmt.money(e.d("rate"))}" else "") +
+                    (if (e.s("note").isNotEmpty()) " • " + e.s("note") else ""),
                 Fmt.money(e.d("amount")), red, { kilnExpForm(e) }, { store.delete("kilnExp", e.s("id")) }))
         } else {
             val all = store.list("personal")
@@ -621,7 +679,8 @@ class MainActivity : Activity() {
                 smallBtn("➕ आमदनी", green) { personalForm(null, "आमदनी") })
             content.addView(b)
             catChart("इस महीने खर्च category", all.filter { it.s("kind") == "खर्च" && Fmt.monthOf(it.s("date")) == m }, blue)
-            val list = all.filter { matches(it) }.sortedByDescending { it.s("date") }
+            content.addView(chipRow(listOf("all" to "सब", "today" to "आज", "month" to "इस महीने"), expFilter) { expFilter = it; render() })
+            val list = all.filter { matches(it) && filterOk(it.s("date")) }.sortedByDescending { it.s("date") }
             if (list.isEmpty()) empty("अभी रोज़ का खर्च नहीं लिखा है।")
             for (e in list.take(60)) {
                 val inc = e.s("kind") == "आमदनी"
@@ -638,7 +697,7 @@ class MainActivity : Activity() {
     private fun moneyForm(existing: JSONObject?) {
         showForm(if (existing == null) "💸 पैसा भेजा / आया" else "💸 entry बदलो", listOf(
             Field("date", "तारीख", "date"),
-            Field("dir", "पैसा आया या गया", "select", listOf("आया", "गया"), existing?.s("dir") ?: "गया"),
+            Field("dir", "प्रकार", "select", listOf("आया", "गया", "उधार लिया", "उधार दिया"), existing?.s("dir") ?: "गया"),
             Field("name", "किसने भेजा / किसको भेजा (नाम)"),
             Field("amount", "रकम ₹", "number"),
             Field("method", "तरीका", "select", listOf("Cash", "UPI", "Bank", "अन्य"), existing?.s("method") ?: "Cash"),
@@ -659,13 +718,18 @@ class MainActivity : Activity() {
             statCard("💸 कुल पैसा गया", Fmt.money(outTotal), "इस महीने ${Fmt.money(outMonth)}", red)))
         content.addView(row(statCard("Balance (आया − गया)", Fmt.money(inTotal - outTotal), "",
             if (inTotal >= outTotal) green else red)))
+        val udhaarLiya = all.filter { it.s("dir") == "उधार लिया" }.sumOf { it.d("amount") }
+        val udhaarDiya = all.filter { it.s("dir") == "उधार दिया" }.sumOf { it.d("amount") }
+        content.addView(row(statCard("🤝 उधार लिया (देना बाकी)", Fmt.money(udhaarLiya), "", amber),
+            statCard("🤝 उधार दिया (लेना बाकी)", Fmt.money(udhaarDiya), "", blue)))
+        content.addView(chipRow(listOf("all" to "सब", "today" to "आज", "month" to "इस महीने"), expFilter) { expFilter = it; render() })
         content.addView(btn("➕ पैसा भेजा / आया entry") { moneyForm(null) })
         content.addView(tv("नाम खोजने के लिए ऊपर 🔍 दबाओ", 12, mut).apply { setPadding(0, dp(8), 0, 0) })
-        val list = all.filter { matches(it) }.sortedByDescending { it.s("date") }
+        val list = all.filter { matches(it) && filterOk(it.s("date")) }.sortedByDescending { it.s("date") }
         if (list.isEmpty()) empty("अभी पैसा भेजा/आया की कोई entry नहीं है।")
         for (e in list.take(80)) {
-            val aya = e.s("dir") == "आया"
-            content.addView(entryCard((if (aya) "💵 आया — " else "💸 गया — ") + e.s("name"),
+            val aya = e.s("dir") == "आया" || e.s("dir") == "उधार लिया"
+            content.addView(entryCard((when (e.s("dir")) { "आया" -> "💵 आया — "; "उधार लिया" -> "🤝 उधार लिया — "; "उधार दिया" -> "🤝 उधार दिया — "; else -> "💸 गया — " }) + e.s("name"),
                 Fmt.pretty(e.s("date")) + " • " + e.s("method") +
                     (if (e.s("note").isNotEmpty()) " • " + e.s("note") else ""),
                 (if (aya) "+" else "-") + Fmt.money(e.d("amount")), if (aya) green else red,
@@ -679,7 +743,7 @@ class MainActivity : Activity() {
 
     // ---------- REPORTS ----------
     private fun reportText(range: String): String {
-        val label = when (range) { "day" -> "आज"; "week" -> "पिछले 7 दिन"; else -> "इस महीने" }
+        val label = when (range) { "day" -> "आज"; "week" -> "पिछले 7 दिन"; "custom" -> "${Fmt.pretty(rangeFrom)} से ${Fmt.pretty(rangeTo)}"; else -> "इस महीने" }
         val kExp = store.list("kilnExp").filter { inRange(it.s("date"), range) }
         val pathai = store.list("pathai").filter { inRange(it.s("date"), range) }
         val prod = store.list("production").filter { inRange(it.s("date"), range) }
@@ -692,7 +756,10 @@ class MainActivity : Activity() {
             "पैसा आया: ${Fmt.money(store.list("money").filter { inRange(it.s("date"), range) && it.s("dir") == "आया" }.sumOf { it.d("amount") })}, पैसा गया: ${Fmt.money(store.list("money").filter { inRange(it.s("date"), range) && it.s("dir") == "गया" }.sumOf { it.d("amount") })}\n" +
             "रोज़ खर्च: ${Fmt.money(personal.filter { it.s("kind") == "खर्च" }.sumOf { it.d("amount") })}, आमदनी: ${Fmt.money(personal.filter { it.s("kind") == "आमदनी" }.sumOf { it.d("amount") })}\n" +
             "मजदूरी देना बाकी: ${Fmt.money(workers().sumOf { (workerWageEarned(it) - workerPaid(it)).coerceAtLeast(0.0) })}\n" +
-            "Stock — कच्ची ${Fmt.num(kachchi)}, भट्ठे में ${Fmt.num(inKiln)}, पकी ${Fmt.num(pakki)}"
+            "Stock — कच्ची ${Fmt.num(kachchi)}, भट्ठे में ${Fmt.num(inKiln)}, पकी ${Fmt.num(pakki)}\n" +
+            aiSummary(if (range == "month") Fmt.thisMonth() else null).let {
+                "🤖 AI हिसाब — Plus आया ${Fmt.money(it.first)}, Minus खर्च ${Fmt.money(it.second)}, बचा ${Fmt.money(it.third)}"
+            }
     }
     private fun csvText(): String {
         val sb = StringBuilder()
@@ -715,7 +782,11 @@ class MainActivity : Activity() {
         return sb.toString()
     }
     private fun screenReport() {
-        content.addView(chipRow(listOf("day" to "आज", "week" to "7 दिन", "month" to "इस महीने"), reportRange) { reportRange = it; render() })
+        content.addView(chipRow(listOf("day" to "आज", "week" to "7 दिन", "month" to "इस महीने", "custom" to "तारीख चुनो"), reportRange) {
+            reportRange = it; if (it == "custom") pickRange() else render()
+        })
+        if (reportRange == "custom" && rangeFrom.isNotEmpty())
+            content.addView(tv("📅 ${Fmt.pretty(rangeFrom)} — ${Fmt.pretty(rangeTo)}", 14, amber, true).apply { setPadding(0, dp(8), 0, 0) })
         val prodR = store.list("production").filter { inRange(it.s("date"), reportRange) }
         val kExp = store.list("kilnExp").filter { inRange(it.s("date"), reportRange) }
         val pathai = store.list("pathai").filter { inRange(it.s("date"), reportRange) }
@@ -726,9 +797,23 @@ class MainActivity : Activity() {
             statCard("पथाई", Fmt.num(pathai.sumOf { it.d("count") }), "ईंट", orange),
             statCard("इस महीने खर्च", Fmt.money(monthExpense()), "भट्ठा + मजदूरी", red)))
         val rc = card(); rc.addView(tv(reportText(reportRange), 14, txt)); content.addView(rc)
-        content.addView(btn("📤 रिपोर्ट WhatsApp/share करो", green) { shareText(reportText(reportRange), "रिपोर्ट") })
-        content.addView(btn("📄 CSV export (Excel वाला हिसाब)", blue) { shareText(csvText(), "भट्ठा हिसाब CSV") })
+        content.addView(btn("📄 PDF रिपोर्ट share / save करो", orange) { reportPdfDialog() })
+        content.addView(btn("📤 रिपोर्ट text WhatsApp/share करो", green) { shareText(reportText(reportRange), "रिपोर्ट") })
+        content.addView(btn("📊 Excel/CSV file share / save करो", blue) { csvFileDialog() })
         catChart("भट्ठा खर्च category", kExp, orange)
+        // महीने-wise खर्च chart (पिछले 6 महीने)
+        val months = (5 downTo 0).map { back ->
+            val c = Calendar.getInstance(); c.add(Calendar.MONTH, -back)
+            String.format("%04d-%02d", c.get(Calendar.YEAR), c.get(Calendar.MONTH) + 1)
+        }
+        val monthVals = months.map { m -> store.list("kilnExp").filter { Fmt.monthOf(it.s("date")) == m }.sumOf { it.d("amount") } }
+        val mc = card(); mc.addView(tv("📈 महीने-wise भट्ठा खर्च ₹", 15, txt, true))
+        mc.addView(BarChart(this, months.map { it.substring(5) }, monthVals, red, mut)); content.addView(mc)
+        // पिछले 7 दिन पथाई
+        val labels7 = (6 downTo 0).map { Fmt.daysAgo(it).substring(8) }
+        val vals7 = (6 downTo 0).map { d -> store.list("pathai").filter { it.s("date") == Fmt.daysAgo(d) }.sumOf { it.d("count") } }
+        val pc = card(); pc.addView(tv("📈 पिछले 7 दिन पथाई (ईंट)", 15, txt, true))
+        pc.addView(BarChart(this, labels7, vals7, orange, mut)); content.addView(pc)
 
         // worker report
         content.addView(tv("👷 मजदूर रिपोर्ट", 16, txt, true).apply { setPadding(0, dp(14), 0, 0) })
@@ -743,8 +828,11 @@ class MainActivity : Activity() {
         content.addView(tv("💾 Backup", 16, txt, true).apply { setPadding(0, dp(14), 0, 0) })
         val bc = card()
         bc.addView(tv("पूरा हिसाब backup file में save करो। Phone बदले या app हटे तो इसी से वापस आएगा।", 13, mut))
-        bc.addView(btn("⬆️ Backup share/save करो", blue) { shareText(store.exportJson(), "भट्ठा हिसाब backup") })
-        bc.addView(btn("⬇️ Backup से वापस लाओ (paste करो)", amber) { importDialog() })
+        bc.addView(tv(if (store.getBool("autoBackup", true)) "✅ Auto backup चालू — Downloads/BhattaHisaab में अपने आप save होता है" else "Auto backup बंद है (Settings में चालू करो)", 12, green))
+        bc.addView(btn("⬆️ Backup file share करो", blue) { backupShare() })
+        bc.addView(btn("💾 Backup phone में save करो", green) { backupSave() })
+        bc.addView(btn("⬇️ Backup file से वापस लाओ", amber) { pickRestoreFile() })
+        bc.addView(btn("⬇️ Backup paste करके वापस लाओ", amber) { importDialog() })
         content.addView(bc)
     }
     private fun importDialog() {
@@ -763,6 +851,394 @@ class MainActivity : Activity() {
                 if (searchQ.isNotEmpty()) toast("खोज: $searchQ — साफ़ करने के लिए फिर 🔍") }
             .setNeutralButton("साफ़ करो") { _, _ -> searchQ = ""; render() }
             .setNegativeButton("रद्द", null).show()
+    }
+
+    // ---------- ☰ MENU / PHOTO / VOICE / CALCULATOR / PDF / BACKUP ----------
+    private fun menuDialog() {
+        val items = arrayOf(
+            "📷 Photo से हिसाब पढ़ो", "🎤 बोलकर entry", "🧮 Calculator",
+            "📄 PDF रिपोर्ट share/save", "📊 Excel/CSV file", "➕ नई सामग्री category",
+            "💾 Backup save करो", "⬇️ Backup से वापस लाओ",
+            if (dark) "☀️ Light mode" else "🌙 Dark mode", "⚙️ Settings")
+        AlertDialog.Builder(this).setTitle("☰ मेनू").setItems(items) { _, i ->
+            when (i) {
+                0 -> photoEntryDialog(); 1 -> voiceEntry(); 2 -> calculatorDialog()
+                3 -> reportPdfDialog(); 4 -> csvFileDialog(); 5 -> addCategoryDialog()
+                6 -> backupSave(); 7 -> pickRestoreFile()
+                8 -> { store.putBool("dark", !dark); buildUi() }
+                9 -> settingsDialog()
+            }
+        }.show()
+    }
+
+    private fun photoEntryDialog() {
+        AlertDialog.Builder(this).setTitle("📷 Photo से हिसाब")
+            .setMessage("रसीद / पर्ची / हाथ के हिसाब की photo लो या gallery से चुनो। AI रकम-नाम-तारीख पढ़ेगा, तुम confirm करके save करोगे।")
+            .setPositiveButton("📸 Camera") { _, _ -> openCamera() }
+            .setNeutralButton("🖼 Gallery") { _, _ -> openGallery() }
+            .setNegativeButton("रद्द", null).show()
+    }
+    private fun openCamera() {
+        try {
+            val dir = File(cacheDir, "shared").apply { mkdirs() }
+            val f = File(dir, "photo-${System.currentTimeMillis()}.jpg")
+            pendingPhotoUri = FileProvider.getUriForFile(this, "com.manish.bhattahisaab.fileprovider", f)
+            val intent = Intent(MediaStore.ACTION_IMAGE_CAPTURE).apply {
+                putExtra(MediaStore.EXTRA_OUTPUT, pendingPhotoUri)
+                addFlags(Intent.FLAG_GRANT_WRITE_URI_PERMISSION or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            startActivityForResult(intent, REQ_CAMERA)
+        } catch (e: Exception) { toast("Camera नहीं खुला") }
+    }
+    private fun openGallery() {
+        try {
+            startActivityForResult(Intent(Intent.ACTION_GET_CONTENT).apply { type = "image/*" }, REQ_GALLERY)
+        } catch (e: Exception) { toast("Gallery नहीं खुली") }
+    }
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (resultCode != RESULT_OK) return
+        when (requestCode) {
+            REQ_CAMERA -> pendingPhotoUri?.let { readPhoto(it) }
+            REQ_GALLERY -> data?.data?.let { readPhoto(it) }
+            REQ_RESTORE -> data?.data?.let { uri ->
+                try {
+                    val text = contentResolver.openInputStream(uri)?.bufferedReader()?.readText() ?: ""
+                    if (store.importJson(text)) { toast("✅ हिसाब वापस आ गया"); buildUi() }
+                    else toast("ये backup file सही नहीं है")
+                } catch (e: Exception) { toast("File नहीं पढ़ी गई") }
+            }
+        }
+    }
+    private fun readPhoto(uri: Uri) {
+        toast("🤖 Photo पढ़ रहा हूँ…")
+        Ocr.recognize(this, uri) { parsed, err ->
+            runOnUiThread {
+                if (parsed == null) toast(err ?: "Photo नहीं पढ़ी गई")
+                else confirmParsedDialog(parsed, "📷 Photo से पढ़ा हिसाब")
+            }
+        }
+    }
+
+    /** OCR/voice से पढ़ी entry — confirm किए बिना save नहीं। */
+    private fun confirmParsedDialog(p: ParsedEntry, title: String) {
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(18), dp(8), dp(18), dp(4)) }
+        if (p.rawText.isNotEmpty()) {
+            box.addView(tv("पढ़ा गया:", 12, mut, true))
+            box.addView(tv(p.rawText.take(400), 12, mut))
+        }
+        fun field(label: String, value: String, numeric: Boolean = false): EditText {
+            box.addView(tv(label, 13, mut, true).apply { setPadding(0, dp(10), 0, dp(2)) })
+            val et = EditText(this).apply {
+                setText(value); textSize = 16f
+                if (numeric) inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL
+            }
+            box.addView(et); return et
+        }
+        box.addView(tv("कहाँ जोड़ें?", 13, mut, true).apply { setPadding(0, dp(10), 0, dp(2)) })
+        val types = listOf("भट्ठा खर्च", "रोज़ खर्च", "पैसा आया", "पैसा गया", "उधार लिया", "उधार दिया")
+        val typeSp = Spinner(this)
+        typeSp.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, types)
+        typeSp.setSelection(types.indexOf(p.guessType).coerceAtLeast(0))
+        box.addView(typeSp)
+        val amtEt = field("रकम ₹", if (p.amount > 0) Fmt.num(p.amount).replace(",", "") else "", true)
+        val nameEt = field("नाम / नोट", p.name)
+        val dateEt = field("तारीख (yyyy-mm-dd)", p.date.ifEmpty { Fmt.today() })
+        val sv = ScrollView(this); sv.addView(box)
+        AlertDialog.Builder(this).setTitle(title).setView(sv)
+            .setPositiveButton("✅ Confirm — Save करो") { _, _ ->
+                val amount = amtEt.text.toString().replace(",", "").toDoubleOrNull() ?: 0.0
+                if (amount <= 0) { toast("रकम सही लिखो"); return@setPositiveButton }
+                val date = dateEt.text.toString().trim().ifEmpty { Fmt.today() }
+                val name = nameEt.text.toString().trim()
+                when (typeSp.selectedItem.toString()) {
+                    "भट्ठा खर्च" -> {
+                        val cat = kilnCats().firstOrNull { name.contains(it.substringBefore("/")) } ?: "अन्य"
+                        store.add("kilnExp", JSONObject().put("date", date).put("cat", cat)
+                            .put("amount", amount).put("note", name))
+                        tab = "exp"; expMode = "kiln"
+                    }
+                    "रोज़ खर्च" -> {
+                        store.add("personal", JSONObject().put("date", date).put("cat", "अन्य")
+                            .put("kind", "खर्च").put("amount", amount).put("note", name))
+                        tab = "exp"; expMode = "personal"
+                    }
+                    else -> {
+                        val dir = typeSp.selectedItem.toString().removePrefix("पैसा ").trim()
+                        store.add("money", JSONObject().put("date", date).put("dir", dir)
+                            .put("name", name.ifEmpty { "—" }).put("amount", amount)
+                            .put("method", "Cash").put("note", ""))
+                        tab = "exp"; expMode = "money"
+                    }
+                }
+                toast("✅ Save हो गया"); render()
+            }
+            .setNegativeButton("रद्द", null).show()
+    }
+
+    private fun voiceEntry() {
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), REQ_MIC); return
+        }
+        if (!SpeechRecognizer.isRecognitionAvailable(this)) { toast("इस phone में voice typing नहीं है"); return }
+        val sr = SpeechRecognizer.createSpeechRecognizer(this)
+        toast("🎤 बोलो — जैसे: कोयला पाँच हज़ार रुपये")
+        sr.setRecognitionListener(object : RecognitionListener {
+            override fun onResults(results: Bundle?) {
+                val text = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull() ?: ""
+                sr.destroy()
+                if (text.isBlank()) toast("सुना नहीं, फिर बोलो")
+                else confirmParsedDialog(Ocr.parseSpoken(text), "🎤 सुना: $text")
+            }
+            override fun onError(error: Int) { sr.destroy(); toast("Voice नहीं सुना, फिर कोशिश करो") }
+            override fun onReadyForSpeech(p: Bundle?) {}
+            override fun onBeginningOfSpeech() {}
+            override fun onRmsChanged(r: Float) {}
+            override fun onBufferReceived(b: ByteArray?) {}
+            override fun onEndOfSpeech() {}
+            override fun onPartialResults(p: Bundle?) {}
+            override fun onEvent(t: Int, p: Bundle?) {}
+        })
+        sr.startListening(Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, "hi-IN")
+            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+        })
+    }
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == REQ_MIC && grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED) voiceEntry()
+        else if (requestCode == REQ_MIC) toast("Mic permission नहीं मिली")
+    }
+
+    private fun calculatorDialog() {
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(16), dp(8), dp(16), dp(4)) }
+        val display = EditText(this).apply {
+            hint = "जैसे 1250×8+500"; textSize = 22f; gravity = Gravity.END
+            inputType = InputType.TYPE_CLASS_TEXT
+        }
+        box.addView(display)
+        val result = tv("", 20, green, true).apply { gravity = Gravity.END }
+        box.addView(result)
+        val keys = listOf(listOf("7", "8", "9", "÷"), listOf("4", "5", "6", "×"),
+            listOf("1", "2", "3", "−"), listOf("0", ".", "%", "+"), listOf("(", ")", "⌫", "="))
+        for (rowKeys in keys) {
+            val r = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            for (k in rowKeys) {
+                val b = TextView(this).apply {
+                    text = k; textSize = 20f; gravity = Gravity.CENTER; setTextColor(txt)
+                    background = round(if (k == "=") orange else card2, 12)
+                    if (k == "=") setTextColor(Color.WHITE)
+                    setPadding(0, dp(12), 0, dp(12))
+                    layoutParams = LinearLayout.LayoutParams(0, -2, 1f).apply { setMargins(dp(3), dp(3), dp(3), dp(3)) }
+                    setOnClickListener {
+                        when (k) {
+                            "⌫" -> display.setText(display.text.toString().dropLast(1))
+                            "=" -> {
+                                val v = evalExpr(display.text.toString())
+                                result.text = if (v == null) "गलत हिसाब" else "= " + Fmt.num(v)
+                            }
+                            else -> display.append(k)
+                        }
+                        display.setSelection(display.text.length)
+                    }
+                }
+                r.addView(b)
+            }
+            box.addView(r)
+        }
+        AlertDialog.Builder(this).setTitle("🧮 Calculator").setView(box)
+            .setPositiveButton("बंद करो", null).show()
+    }
+    private fun evalExpr(expr: String): Double? {
+        val s = expr.replace("×", "*").replace("÷", "/").replace("−", "-").replace(",", "").trim()
+        if (s.isEmpty()) return null
+        var pos = 0
+        fun peek(): Char? = if (pos < s.length) s[pos] else null
+        fun parseExpr(): Double {
+            var v = parseTerm()
+            while (peek() == '+' || peek() == '-') { val op = s[pos++]; val r = parseTerm(); v = if (op == '+') v + r else v - r }
+            return v
+        }
+        fun parseTerm(): Double {
+            var v = parseFactor()
+            while (peek() == '*' || peek() == '/' || peek() == '%') {
+                val op = s[pos++]; val r = parseFactor()
+                v = when (op) { '*' -> v * r; '/' -> if (r == 0.0) Double.NaN else v / r; else -> v * r / 100.0 }
+            }
+            return v
+        }
+        fun parseFactor(): Double {
+            peek()?.let { if (it == ' ') { pos++; return parseFactor() } }
+            if (peek() == '(') { pos++; val v = parseExpr(); if (peek() == ')') pos++; return v }
+            if (peek() == '-') { pos++; return -parseFactor() }
+            val start = pos
+            while (pos < s.length && (s[pos].isDigit() || s[pos] == '.')) pos++
+            return s.substring(start, pos).toDoubleOrNull() ?: Double.NaN
+        }
+        return try { val v = parseExpr(); if (v.isNaN() || v.isInfinite()) null else v } catch (e: Exception) { null }
+    }
+
+    // ---------- PDF ----------
+    private fun pdfChoiceDialog(title: String, make: () -> File, fileName: String) {
+        AlertDialog.Builder(this).setTitle(title)
+            .setMessage("PDF को WhatsApp पर share करो या phone के Downloads में save करो।")
+            .setPositiveButton("📤 Share करो") { _, _ ->
+                try { PdfMaker.share(this, make()) } catch (e: Exception) { toast("PDF नहीं बना") }
+            }
+            .setNeutralButton("💾 Phone में save") { _, _ ->
+                try {
+                    val path = PdfMaker.saveToDownloads(this, make(), fileName, "application/pdf")
+                    toast(if (path != null) "✅ Save हुआ: $path" else "Save नहीं हुआ")
+                } catch (e: Exception) { toast("PDF नहीं बना") }
+            }
+            .setNegativeButton("रद्द", null).show()
+    }
+    private fun rangeLabel(range: String) = when (range) {
+        "day" -> "आज ${Fmt.pretty(Fmt.today())}"; "week" -> "पिछले 7 दिन"
+        "custom" -> "${Fmt.pretty(rangeFrom)} से ${Fmt.pretty(rangeTo)}"; else -> "इस महीने"
+    }
+    private fun reportPdfDialog() {
+        val range = reportRange
+        pdfChoiceDialog("📄 PDF रिपोर्ट (${rangeLabel(range)})", { buildReportPdf(range) },
+            "bhatta-report-${Fmt.today()}.pdf")
+    }
+    private fun buildReportPdf(range: String): File {
+        val kilnName = store.getStr("kilnName", "भट्ठा हिसाब")
+        val kExp = store.list("kilnExp").filter { inRange(it.s("date"), range) }.sortedBy { it.s("date") }
+        val personal = store.list("personal").filter { inRange(it.s("date"), range) }.sortedBy { it.s("date") }
+        val money = store.list("money").filter { inRange(it.s("date"), range) }.sortedBy { it.s("date") }
+        val pathai = store.list("pathai").filter { inRange(it.s("date"), range) }
+        val prod = store.list("production").filter { inRange(it.s("date"), range) }
+        val (kachchi, inKiln, pakki) = stock()
+        val sum = aiSummary(if (range == "month") Fmt.thisMonth() else null)
+        val sections = listOf(
+            PdfMaker.Section("🤖 AI हिसाब summary", listOf(
+                "**➕ Plus (पैसा आया + आमदनी): ${Fmt.money(sum.first)}",
+                "**➖ Minus (खर्च + पैसा गया + मजदूरी): ${Fmt.money(sum.second)}",
+                "**बचा (Plus − Minus): ${Fmt.money(sum.third)}",
+                "मजदूरी देना बाकी: ${Fmt.money(workers().sumOf { (workerWageEarned(it) - workerPaid(it)).coerceAtLeast(0.0) })}",
+                "उधार लिया (देना बाकी): ${Fmt.money(store.list("money").filter { it.s("dir") == "उधार लिया" }.sumOf { it.d("amount") })}",
+                "उधार दिया (लेना बाकी): ${Fmt.money(store.list("money").filter { it.s("dir") == "उधार दिया" }.sumOf { it.d("amount") })}")),
+            PdfMaker.Section("🧱 उत्पादन", listOf(
+                "पथाई: ${Fmt.num(pathai.sumOf { it.d("count") } + prod.sumOf { it.d("kachchi") })} ईंट",
+                "पकी निकासी: ${Fmt.num(prod.sumOf { it.d("nikasi") })} ईंट",
+                "Stock — कच्ची ${Fmt.num(kachchi)}, भट्ठे में ${Fmt.num(inKiln)}, पकी ${Fmt.num(pakki)}")),
+            PdfMaker.Section("🧾 सामग्री / भट्ठा खर्च — कुल ${Fmt.money(kExp.sumOf { it.d("amount") })}",
+                kExp.map { "${Fmt.pretty(it.s("date"))} • ${it.s("cat")}" +
+                    (if (it.d("qty") > 0) " ${Fmt.num(it.d("qty"))} ${it.s("unit")} × ${Fmt.money(it.d("rate"))}" else "") +
+                    " — ${Fmt.money(it.d("amount"))}" + (if (it.s("note").isNotEmpty()) " (${it.s("note")})" else "") }),
+            PdfMaker.Section("👷 मजदूर हिसाब", workers().map { w ->
+                val bricks = store.list("pathai").filter { it.s("workerId") == w.s("id") }.sumOf { it.d("count") }
+                val due = workerWageEarned(w) - workerPaid(w)
+                "${w.s("name")}: पथाई ${Fmt.num(bricks)} ईंट, बनी ${Fmt.money(workerWageEarned(w))}, दिया ${Fmt.money(workerPaid(w))}, " +
+                    if (due > 0) "देना बाकी ${Fmt.money(due)}" else "advance/बराबर ${Fmt.money(-due)}"
+            }),
+            PdfMaker.Section("💸 पैसा भेजा / आया / उधार",
+                money.map { "${Fmt.pretty(it.s("date"))} • ${it.s("dir")} — ${it.s("name")}: ${Fmt.money(it.d("amount"))} (${it.s("method")})" }),
+            PdfMaker.Section("🛒 रोज़ खर्च / आमदनी",
+                personal.map { "${Fmt.pretty(it.s("date"))} • ${it.s("kind")} ${it.s("cat")}: ${Fmt.money(it.d("amount"))}" +
+                    (if (it.s("note").isNotEmpty()) " (${it.s("note")})" else "") })
+        )
+        return PdfMaker.build(this, kilnName, "रिपोर्ट • ${rangeLabel(range)} • ${Fmt.pretty(Fmt.today())}", sections)
+    }
+    private fun workerPdfDialog(w: JSONObject) {
+        pdfChoiceDialog("📄 ${w.s("name")} का हिसाब PDF", {
+            val bricks = store.list("pathai").filter { it.s("workerId") == w.s("id") }.sumOf { it.d("count") }
+            val due = workerWageEarned(w) - workerPaid(w)
+            val sections = listOf(
+                PdfMaker.Section("👷 ${w.s("name")}", listOf(
+                    "पथाई कुल: ${Fmt.num(bricks)} ईंट",
+                    "मजदूरी बनी: ${Fmt.money(workerWageEarned(w))}",
+                    "दिया गया: ${Fmt.money(workerPaid(w))}",
+                    if (due > 0) "**देना बाकी: ${Fmt.money(due)}" else "**advance/बराबर: ${Fmt.money(-due)}")),
+                PdfMaker.Section("🧱 पथाई record",
+                    store.list("pathai").filter { it.s("workerId") == w.s("id") }.sortedBy { it.s("date") }
+                        .map { "${Fmt.pretty(it.s("date"))} — ${Fmt.num(it.d("count"))} ईंट" }),
+                PdfMaker.Section("💵 payment / पेशगी record",
+                    store.list("workerPay").filter { it.s("workerId") == w.s("id") }.sortedBy { it.s("date") }
+                        .map { "${Fmt.pretty(it.s("date"))} — ${if (it.s("type") == "advance") "पेशगी" else "payment"} ${Fmt.money(it.d("amount"))}" }))
+            PdfMaker.build(this, store.getStr("kilnName", "भट्ठा हिसाब"),
+                "मजदूर हिसाब • ${w.s("name")} • ${Fmt.pretty(Fmt.today())}", sections)
+        }, "majdoor-${w.s("name")}-${Fmt.today()}.pdf")
+    }
+    private fun kilnPdfDialog() {
+        pdfChoiceDialog("📄 सामग्री खर्च PDF", {
+            val all = store.list("kilnExp").sortedBy { it.s("date") }
+            val byCat = all.groupBy { it.s("cat") }.mapValues { e -> e.value.sumOf { it.d("amount") } }
+                .entries.sortedByDescending { it.value }
+            PdfMaker.build(this, store.getStr("kilnName", "भट्ठा हिसाब"),
+                "सामग्री खर्च • ${Fmt.pretty(Fmt.today())}", listOf(
+                    PdfMaker.Section("कुल खर्च: ${Fmt.money(all.sumOf { it.d("amount") })}",
+                        byCat.map { "${it.key}: ${Fmt.money(it.value)}" }),
+                    PdfMaker.Section("सारी entry", all.map {
+                        "${Fmt.pretty(it.s("date"))} • ${it.s("cat")}" +
+                            (if (it.d("qty") > 0) " ${Fmt.num(it.d("qty"))} ${it.s("unit")} × ${Fmt.money(it.d("rate"))}" else "") +
+                            " — ${Fmt.money(it.d("amount"))}"
+                    })))
+        }, "samagri-kharch-${Fmt.today()}.pdf")
+    }
+    private fun csvFileDialog() {
+        AlertDialog.Builder(this).setTitle("📊 Excel/CSV file")
+            .setMessage("पूरा हिसाब CSV file में — Excel में खुलता है।")
+            .setPositiveButton("📤 Share करो") { _, _ ->
+                try {
+                    val f = File(File(cacheDir, "shared").apply { mkdirs() }, "bhatta-hisaab-${Fmt.today()}.csv")
+                    f.writeText("﻿" + csvText(), Charsets.UTF_8)
+                    PdfMaker.share(this, f, "text/csv")
+                } catch (e: Exception) { toast("File नहीं बनी") }
+            }
+            .setNeutralButton("💾 Phone में save") { _, _ ->
+                val path = PdfMaker.saveTextToDownloads(this, "﻿" + csvText(),
+                    "bhatta-hisaab-${Fmt.today()}.csv", "text/csv")
+                toast(if (path != null) "✅ Save हुआ: $path" else "Save नहीं हुआ")
+            }
+            .setNegativeButton("रद्द", null).show()
+    }
+
+    // ---------- BACKUP ----------
+    private var lastAutoBackupDay = ""
+    private fun autoBackup() {
+        try {
+            if (!store.getBool("autoBackup", true)) return
+            val today = Fmt.today()
+            if (lastAutoBackupDay == today || store.getStr("lastAutoBackup") == today) return
+            lastAutoBackupDay = today; store.putStr("lastAutoBackup", today)
+            File(filesDir, "auto-backup.json").writeText(store.exportJson(), Charsets.UTF_8)
+            PdfMaker.saveTextToDownloads(this, store.exportJson(), "bhatta-hisaab-backup.json", "application/json")
+        } catch (e: Exception) { }
+    }
+    private fun backupShare() {
+        try {
+            val f = File(File(cacheDir, "shared").apply { mkdirs() }, "bhatta-hisaab-backup-${Fmt.today()}.json")
+            f.writeText(store.exportJson(), Charsets.UTF_8)
+            PdfMaker.share(this, f, "application/json")
+        } catch (e: Exception) { toast("Backup नहीं बना") }
+    }
+    private fun backupSave() {
+        val path = PdfMaker.saveTextToDownloads(this, store.exportJson(),
+            "bhatta-hisaab-backup-${Fmt.today()}.json", "application/json")
+        toast(if (path != null) "✅ Backup save हुआ: $path" else "Backup save नहीं हुआ")
+    }
+    private fun pickRestoreFile() {
+        try {
+            startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE); type = "*/*"
+            }, REQ_RESTORE)
+        } catch (e: Exception) { toast("File picker नहीं खुला") }
+    }
+    private fun pickRange() {
+        val c = Calendar.getInstance()
+        DatePickerDialog(this, { _, y, m, d ->
+            rangeFrom = String.format("%04d-%02d-%02d", y, m + 1, d)
+            DatePickerDialog(this, { _, y2, m2, d2 ->
+                rangeTo = String.format("%04d-%02d-%02d", y2, m2 + 1, d2)
+                if (rangeTo < rangeFrom) { val t = rangeFrom; rangeFrom = rangeTo; rangeTo = t }
+                render()
+            }, c.get(Calendar.YEAR), c.get(Calendar.MONTH), c.get(Calendar.DAY_OF_MONTH))
+                .apply { setTitle("कब तक?") }.show()
+        }, c.get(Calendar.YEAR), c.get(Calendar.MONTH), c.get(Calendar.DAY_OF_MONTH))
+            .apply { setTitle("कब से?") }.show()
     }
 
     // ---------- SETTINGS ----------
@@ -785,7 +1261,12 @@ class MainActivity : Activity() {
             isChecked = store.getBool("reminder", false); setTextColor(txt)
         }
         box.addView(rem)
-        box.addView(tv("भट्ठा हिसाब v1.0 • हिसाब phone में ही रहता है, internet नहीं चाहिए।", 11, mut)
+        val autoBk = CheckBox(this).apply {
+            text = "Auto backup (Downloads में अपने आप save)"
+            isChecked = store.getBool("autoBackup", true); setTextColor(txt)
+        }
+        box.addView(autoBk)
+        box.addView(tv("भट्ठा हिसाब v2.0 • Photo OCR, PDF, AI हिसाब • data phone में ही रहता है।", 11, mut)
             .apply { setPadding(0, dp(12), 0, 0) })
         val sv = ScrollView(this); sv.addView(box)
         AlertDialog.Builder(this).setTitle("⚙️ Settings").setView(sv)
@@ -795,6 +1276,7 @@ class MainActivity : Activity() {
                 store.putNum("wageRate", wage.text.toString().toDoubleOrNull() ?: 600.0)
                 store.putStr("pin", pin.text.toString().trim())
                 store.putBool("reminder", rem.isChecked)
+                store.putBool("autoBackup", autoBk.isChecked)
                 if (rem.isChecked) setReminder() else cancelReminder()
                 unlocked = true; buildUi(); toast("✅ Save हो गया")
             }

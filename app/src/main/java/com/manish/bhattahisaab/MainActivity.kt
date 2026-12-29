@@ -409,7 +409,8 @@ class MainActivity : Activity() {
         val hero = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             background = GradientDrawable(GradientDrawable.Orientation.TL_BR,
-                intArrayOf(Color.parseColor("#F97316"), Color.parseColor("#C2410C"))).apply { cornerRadius = dp(20).toFloat() } setPadding(dp(16), dp(12), dp(16), dp(12))
+                intArrayOf(Color.parseColor("#F97316"), Color.parseColor("#C2410C"))).apply { cornerRadius = dp(20).toFloat() }
+            setPadding(dp(16), dp(12), dp(16), dp(12))
             layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) }
         }
         hero.addView(tv("🤖 AI हिसाब — कुल बचा (Plus − Minus)", 13, Color.WHITE))
@@ -1055,26 +1056,36 @@ class MainActivity : Activity() {
         if (s.isEmpty()) return null
         var pos = 0
         fun peek(): Char? = if (pos < s.length) s[pos] else null
-        fun parseExpr(): Double {
-            var v = parseTerm()
-            while (peek() == '+' || peek() == '-') { val op = s[pos++]; val r = parseTerm(); v = if (op == '+') v + r else v - r }
-            return v
+        lateinit var parseExpr: () -> Double
+        lateinit var parseTerm: () -> Double
+        lateinit var parseFactor: () -> Double
+        parseFactor = {
+            while (peek() == ' ') pos++
+            when {
+                peek() == '(' -> { pos++; val v = parseExpr(); if (peek() == ')') pos++; v }
+                peek() == '-' -> { pos++; -parseFactor() }
+                else -> {
+                    val start = pos
+                    while (pos < s.length && (s[pos].isDigit() || s[pos] == '.')) pos++
+                    s.substring(start, pos).toDoubleOrNull() ?: Double.NaN
+                }
+            }
         }
-        fun parseTerm(): Double {
+        parseTerm = {
             var v = parseFactor()
             while (peek() == '*' || peek() == '/' || peek() == '%') {
                 val op = s[pos++]; val r = parseFactor()
                 v = when (op) { '*' -> v * r; '/' -> if (r == 0.0) Double.NaN else v / r; else -> v * r / 100.0 }
             }
-            return v
+            v
         }
-        fun parseFactor(): Double {
-            peek()?.let { if (it == ' ') { pos++; return parseFactor() } }
-            if (peek() == '(') { pos++; val v = parseExpr(); if (peek() == ')') pos++; return v }
-            if (peek() == '-') { pos++; return -parseFactor() }
-            val start = pos
-            while (pos < s.length && (s[pos].isDigit() || s[pos] == '.')) pos++
-            return s.substring(start, pos).toDoubleOrNull() ?: Double.NaN
+        parseExpr = {
+            var v = parseTerm()
+            while (peek() == '+' || peek() == '-') {
+                val op = s[pos++]; val r = parseTerm()
+                v = if (op == '+') v + r else v - r
+            }
+            v
         }
         return try { val v = parseExpr(); if (v.isNaN() || v.isInfinite()) null else v } catch (e: Exception) { null }
     }

@@ -403,6 +403,26 @@ class MainActivity : Activity() {
         val (kachchi, inKiln, pakki) = stock()
         val monthExp = monthExpense()
 
+        // नया app + खाली data: पुराना हिसाब एक tap में वापस लाओ
+        if (store.isEmptyData()) {
+            val found = findBackupInDownloads()
+            val rc = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                background = GradientDrawable(GradientDrawable.Orientation.TL_BR,
+                    intArrayOf(Color.parseColor("#2563EB"), Color.parseColor("#1D4ED8"))).apply { cornerRadius = dp(20).toFloat() }
+                setPadding(dp(16), dp(14), dp(16), dp(14))
+                layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) }
+            }
+            rc.addView(tv(if (found != null) "✅ पुराना हिसाब मिल गया!" else "पुराना हिसाब वापस लाना है?", 19, Color.WHITE, true))
+            rc.addView(tv(if (found != null) "Downloads में तुम्हारा पुराना backup मिला है। नीचे वाला button दबाओ, सारा हिसाब वापस आ जाएगा।"
+                else "पुराने app में backup save किया था तो नीचे वाला button दबाओ — app खुद खोजकर हिसाब वापस ला देगा।",
+                14, Color.parseColor("#DBEAFE")))
+            rc.addView(btn("⬇️ पुराना हिसाब वापस लाओ", green) { restoreOldHisaab() }.apply {
+                textSize = 19f; setPadding(dp(14), dp(16), dp(14), dp(16))
+            })
+            content.addView(rc)
+        }
+
         // AI हिसाब summary — Plus / Minus / बचा
         val sum = aiSummary(null)
         val sumM = aiSummary(Fmt.thisMonth())
@@ -832,7 +852,8 @@ class MainActivity : Activity() {
         bc.addView(tv(if (store.getBool("autoBackup", true)) "✅ Auto backup चालू — Downloads/BhattaHisaab में अपने आप save होता है" else "Auto backup बंद है (Settings में चालू करो)", 12, green))
         bc.addView(btn("⬆️ Backup file share करो", blue) { backupShare() })
         bc.addView(btn("💾 Backup phone में save करो", green) { backupSave() })
-        bc.addView(btn("⬇️ Backup file से वापस लाओ", amber) { pickRestoreFile() })
+        bc.addView(btn("⬇️ पुराना हिसाब वापस लाओ", green) { restoreOldHisaab() })
+        bc.addView(btn("⬇️ Backup file चुनकर वापस लाओ", amber) { pickRestoreFile() })
         bc.addView(btn("⬇️ Backup paste करके वापस लाओ", amber) { importDialog() })
         content.addView(bc)
     }
@@ -859,13 +880,13 @@ class MainActivity : Activity() {
         val items = arrayOf(
             "📷 Photo से हिसाब पढ़ो", "🎤 बोलकर entry", "🧮 Calculator",
             "📄 PDF रिपोर्ट share/save", "📊 Excel/CSV file", "➕ नई सामग्री category",
-            "💾 Backup save करो", "⬇️ Backup से वापस लाओ",
+            "💾 Backup save करो", "⬇️ पुराना हिसाब वापस लाओ",
             if (dark) "☀️ Light mode" else "🌙 Dark mode", "⚙️ Settings")
         AlertDialog.Builder(this).setTitle("☰ मेनू").setItems(items) { _, i ->
             when (i) {
                 0 -> photoEntryDialog(); 1 -> voiceEntry(); 2 -> calculatorDialog()
                 3 -> reportPdfDialog(); 4 -> csvFileDialog(); 5 -> addCategoryDialog()
-                6 -> backupSave(); 7 -> pickRestoreFile()
+                6 -> backupSave(); 7 -> restoreOldHisaab()
                 8 -> { store.putBool("dark", !dark); buildUi() }
                 9 -> settingsDialog()
             }
@@ -1212,6 +1233,7 @@ class MainActivity : Activity() {
     private fun autoBackup() {
         try {
             if (!store.getBool("autoBackup", true)) return
+            if (store.isEmptyData()) return // खाली app पुराने backup को मिटाए नहीं
             val today = Fmt.today()
             if (lastAutoBackupDay == today || store.getStr("lastAutoBackup") == today) return
             lastAutoBackupDay = today; store.putStr("lastAutoBackup", today)
@@ -1231,6 +1253,75 @@ class MainActivity : Activity() {
             "bhatta-hisaab-backup-${Fmt.today()}.json", "application/json")
         toast(if (path != null) "✅ Backup save हुआ: $path" else "Backup save नहीं हुआ")
     }
+    private var cachedBackup: Pair<String, String>? = null
+    private var backupSearched = false
+    /** Downloads/BhattaHisaab में सबसे नया backup अपने आप खोजो। Pair(file नाम, text) */
+    private fun findBackupInDownloads(force: Boolean = false): Pair<String, String>? {
+        if (backupSearched && !force) return cachedBackup
+        backupSearched = true; cachedBackup = null
+        fun valid(text: String): Boolean = try {
+            val o = JSONObject(text)
+            Store.KEYS.any { (o.optJSONArray(it)?.length() ?: 0) > 0 }
+        } catch (e: Exception) { false }
+        // 1) MediaStore Downloads (अपने package की बनाई file बिना permission पढ़ी जाती है)
+        try {
+            if (Build.VERSION.SDK_INT >= 29) {
+                val proj = arrayOf(MediaStore.Downloads._ID, MediaStore.Downloads.DISPLAY_NAME)
+                contentResolver.query(MediaStore.Downloads.EXTERNAL_CONTENT_URI, proj,
+                    "${MediaStore.Downloads.DISPLAY_NAME} LIKE ?",
+                    arrayOf("%bhatta-hisaab-backup%"),
+                    "${MediaStore.Downloads.DATE_MODIFIED} DESC")?.use { c ->
+                    while (c.moveToNext()) {
+                        val id = c.getLong(0); val name = c.getString(1) ?: "backup"
+                        val uri = android.content.ContentUris.withAppendedId(
+                            MediaStore.Downloads.EXTERNAL_CONTENT_URI, id)
+                        val text = try {
+                            contentResolver.openInputStream(uri)?.bufferedReader()?.readText() ?: ""
+                        } catch (e: Exception) { "" }
+                        if (valid(text)) { cachedBackup = name to text; return cachedBackup }
+                    }
+                }
+            }
+        } catch (e: Exception) { }
+        // 2) सीधा folder (पुराने Android / permission हो तो)
+        try {
+            @Suppress("DEPRECATION")
+            val base = android.os.Environment.getExternalStoragePublicDirectory(
+                android.os.Environment.DIRECTORY_DOWNLOADS)
+            val files = listOf(File(base, "BhattaHisaab"), base)
+                .flatMap { d -> d.listFiles()?.toList() ?: emptyList() }
+                .filter { it.isFile && it.name.contains("bhatta-hisaab-backup") && it.name.endsWith(".json") }
+                .sortedByDescending { it.lastModified() }
+            for (f in files) {
+                val text = try { f.readText(Charsets.UTF_8) } catch (e: Exception) { "" }
+                if (valid(text)) { cachedBackup = f.name to text; return cachedBackup }
+            }
+        } catch (e: Exception) { }
+        return null
+    }
+
+    /** एक tap restore: backup खुद खोजो, confirm करो, हिसाब वापस। */
+    private fun restoreOldHisaab() {
+        val found = findBackupInDownloads(force = true)
+        if (found == null) {
+            AlertDialog.Builder(this).setTitle("⬇️ पुराना हिसाब वापस लाओ")
+                .setMessage("Downloads में backup नहीं मिला।\n\nपहले पुराने app में जाकर \"💾 Backup phone में save करो\" दबाओ, फिर यहाँ आकर ये button फिर दबाओ — हिसाब अपने आप वापस आ जाएगा।\n\nBackup file कहीं और save है तो नीचे से चुन भी सकते हो।")
+                .setPositiveButton("📁 File चुनकर लाओ") { _, _ -> pickRestoreFile() }
+                .setNegativeButton("ठीक है", null).show()
+            return
+        }
+        val warn = if (store.isEmptyData()) "" else "\n\n⚠️ ध्यान दो: अभी का हिसाब पुराने backup वाले से बदल जाएगा।"
+        AlertDialog.Builder(this).setTitle("⬇️ पुराना हिसाब वापस लाओ")
+            .setMessage("पुराना backup मिल गया:\n${found.first}$warn\n\nवापस लाएँ?")
+            .setPositiveButton("हाँ, वापस लाओ") { _, _ ->
+                if (store.importJson(found.second)) {
+                    toast("✅ पुराना हिसाब वापस आ गया!")
+                    tab = "home"; buildUi()
+                } else toast("Backup सही नहीं है")
+            }
+            .setNegativeButton("रद्द", null).show()
+    }
+
     private fun pickRestoreFile() {
         try {
             startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).apply {

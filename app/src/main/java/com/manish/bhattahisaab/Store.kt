@@ -74,9 +74,12 @@ class Store(ctx: Context) {
         o.put("_settings", s)
         return o.toString(2)
     }
+    fun isEmptyData(): Boolean = KEYS.all { arr(it).length() == 0 }
+    fun entryCount(): Int = KEYS.sumOf { arr(it).length() }
     fun importJson(text: String): Boolean {
         return try {
             val o = JSONObject(text)
+            if (KEYS.none { o.optJSONArray(it) != null }) return false
             for (k in KEYS) if (o.has(k)) saveArr(k, o.optJSONArray(k) ?: JSONArray())
             o.optJSONObject("_settings")?.let { s ->
                 val it = s.keys(); while (it.hasNext()) { val k = it.next(); putStr(k, s.optString(k)) }
